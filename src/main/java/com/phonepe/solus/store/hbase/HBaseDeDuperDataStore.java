@@ -36,10 +36,14 @@ import java.util.stream.Stream;
 import lombok.AllArgsConstructor;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.hadoop.hbase.client.Put;
+import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.util.Bytes;
 
 import java.io.IOException;
 import java.util.stream.Collectors;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -61,21 +65,37 @@ public class HBaseDeDuperDataStore<T> implements IDeDuperDataStore<T> {
                        final EntityWithBitPositions<T> entityWithBitPositions,
                        final long ttl,
                        final int deduperExpiry) {
-        final Put put = new Put(HBaseBloomFilterUtils.rowKeyWithPrefix(
-                Bytes.toBytes(HBaseBloomFilterUtils.getRowKey(shardId, clientId, deDuperName))));
-        final Long expiryTime = new Date().getTime() + ttl;
-        put.addColumn(Bytes.toBytes(Constants.HBASE_COLUMN_FAMILY_NAME), Bytes.toBytes(Constants.SHARD_ID_COL_NAME),
-                Bytes.toBytes(shardId));
-        entityWithBitPositions.getBitPositions()
-                .forEach(bitPosition -> put.addColumn(
-                        Bytes.toBytes(Constants.HBASE_COLUMN_FAMILY_NAME),
-                        Bytes.toBytes(bitPosition + Constants.HBASE_TTL_COL_SUFFIX),
-                        Bytes.toBytes(expiryTime)));
-        // Per-entity TTL determines the logical expiryTime stored in each cell; deduperExpiry is
-        // applied at the storage level so each cell expires after the configured storage expiry.
-        // HBase setTTL expects milliseconds
-        put.setTTL(TimeUnit.SECONDS.toMillis(deduperExpiry));
+        final byte[] rowKey = HBaseBloomFilterUtils.rowKeyWithPrefix(
+                Bytes.toBytes(HBaseBloomFilterUtils.getRowKey(shardId, clientId, deDuperName)));
+        final byte[] columnFamily = Bytes.toBytes(Constants.HBASE_COLUMN_FAMILY_NAME);
+        final long expiryTime = new Date().getTime() + ttl;
+        final Set<Integer> uniqueBits = new HashSet<>(entityWithBitPositions.getBitPositions());
+        final List<HBaseGetCommand.ColumnInfo> columns = uniqueBits.stream()
+                .map(bitPosition -> new HBaseGetCommand.ColumnInfo(
+                        columnFamily, Bytes.toBytes(bitPosition + Constants.HBASE_TTL_COL_SUFFIX)))
+                .collect(Collectors.toList());
         try {
+            final Map<HBaseGetCommand.ColumnInfo, byte[]> existingCells = HBaseGetCommand.builder()
+                    .hBaseConnection(connection)
+                    .table(getTableName(level))
+                    .rowkey(rowKey)
+                    .columnInfos(columns)
+                    .build()
+                    .execute();
+            final Put put = new Put(rowKey);
+            put.addColumn(columnFamily, Bytes.toBytes(Constants.SHARD_ID_COL_NAME), Bytes.toBytes(shardId));
+            uniqueBits.forEach(bitPosition -> {
+                final byte[] qualifier = Bytes.toBytes(bitPosition + Constants.HBASE_TTL_COL_SUFFIX);
+                final byte[] existingValue = existingCells.get(new HBaseGetCommand.ColumnInfo(columnFamily, qualifier));
+                final long latestExpiry = Objects.nonNull(existingValue)
+                        ? Math.max(Bytes.toLong(existingValue), expiryTime)
+                        : expiryTime;
+                put.addColumn(columnFamily, qualifier, Bytes.toBytes(latestExpiry));
+            });
+            // Per-entity TTL determines the logical expiryTime stored in each cell; deduperExpiry is
+            // applied at the storage level so each cell expires after the configured storage expiry.
+            // HBase setTTL expects milliseconds
+            put.setTTL(TimeUnit.SECONDS.toMillis(deduperExpiry));
             HBasePutCommand.builder()
                     .hBaseConnection(connection)
                     .table(getTableName(level))
@@ -94,12 +114,49 @@ public class HBaseDeDuperDataStore<T> implements IDeDuperDataStore<T> {
                             final Map<Long, List<EntityWithBitPositions<T>>> shardGroupedEntities,
                             final long ttl,
                             final int deduperExpiry) {
+        final byte[] columnFamily = Bytes.toBytes(Constants.HBASE_COLUMN_FAMILY_NAME);
+        final long expiryTime = new Date().getTime() + ttl;
+        final String resolvedTableName = getTableName(level);
         try {
+            final HBaseBatchGetCommand getCommand = new HBaseBatchGetCommand(
+                    HBaseBloomFilterUtils.createBatchGets(
+                            shardGroupedEntities, Constants.HBASE_COLUMN_FAMILY_NAME, clientId, deDuperName),
+                    connection,
+                    resolvedTableName
+            );
+            final Map<Long, Map<Integer, Long>> existingExpiries = extractExistingExpiries(
+                    getCommand.execute(), shardGroupedEntities);
+
+            final List<Put> puts = shardGroupedEntities.entrySet().stream()
+                    .map(entry -> {
+                        final long shardId = entry.getKey();
+                        final Map<Integer, Long> shardExisting =
+                                existingExpiries.getOrDefault(shardId, Collections.emptyMap());
+                        final Put put = new Put(HBaseBloomFilterUtils.rowKeyWithPrefix(
+                                Bytes.toBytes(HBaseBloomFilterUtils.getRowKey(shardId, clientId, deDuperName))));
+                        put.addColumn(columnFamily, Bytes.toBytes(Constants.SHARD_ID_COL_NAME), Bytes.toBytes(shardId));
+                        entry.getValue().stream()
+                                .flatMap(entityWithBitPositions -> entityWithBitPositions.getBitPositions().stream())
+                                .distinct()
+                                .forEach(bitPosition -> {
+                                    final long latestExpiry = Math.max(
+                                            shardExisting.getOrDefault(bitPosition, Long.MIN_VALUE),
+                                            expiryTime);
+                                    put.addColumn(
+                                            columnFamily,
+                                            Bytes.toBytes(bitPosition + Constants.HBASE_TTL_COL_SUFFIX),
+                                            Bytes.toBytes(latestExpiry));
+                                });
+                        // HBase setTTL expects milliseconds
+                        put.setTTL(TimeUnit.SECONDS.toMillis(deduperExpiry));
+                        return put;
+                    })
+                    .collect(Collectors.toList());
+
             HBaseBatchPutCommand.builder()
                     .connection(connection)
-                    .table(getTableName(level))
-                    .puts(HBaseBloomFilterUtils.createBatchPuts(shardGroupedEntities, ttl,
-                            Constants.HBASE_COLUMN_FAMILY_NAME, clientId, deDuperName, deduperExpiry))
+                    .table(resolvedTableName)
+                    .puts(puts)
                     .build()
                     .execute();
         } catch (IOException e) {
@@ -107,6 +164,39 @@ public class HBaseDeDuperDataStore<T> implements IDeDuperDataStore<T> {
                     String.format(ErrorMessages.ADD_ENTITY_ERROR, getEntities(shardGroupedEntities)),
                     e, ErrorCode.HBASE_ERROR);
         }
+    }
+
+    private Map<Long, Map<Integer, Long>> extractExistingExpiries(
+            final Result[] results,
+            final Map<Long, List<EntityWithBitPositions<T>>> shardGroupedEntities) {
+        final Map<Long, Map<Integer, Long>> existingExpiries = new HashMap<>();
+        if (Objects.isNull(results)) {
+            return existingExpiries;
+        }
+        final byte[] shardIdQualifier = Bytes.toBytes(Constants.SHARD_ID_COL_NAME);
+        Arrays.stream(results)
+                .filter(result -> Objects.nonNull(result) && !result.isEmpty())
+                .forEach(result -> result.getNoVersionMap().forEach((family, familyMap) -> {
+                    final byte[] shardIdBytes = familyMap.get(shardIdQualifier);
+                    if (Objects.isNull(shardIdBytes)) {
+                        return;
+                    }
+                    final long shardId = Bytes.toLong(shardIdBytes);
+                    final Map<Integer, Long> bitExpiries =
+                            existingExpiries.computeIfAbsent(shardId, k -> new HashMap<>());
+                    shardGroupedEntities.getOrDefault(shardId, Collections.emptyList())
+                            .stream()
+                            .flatMap(entityWithBitPositions -> entityWithBitPositions.getBitPositions().stream())
+                            .distinct()
+                            .forEach(bitPosition -> {
+                                final byte[] expiryBytes = familyMap.get(
+                                        Bytes.toBytes(bitPosition + Constants.HBASE_TTL_COL_SUFFIX));
+                                if (Objects.nonNull(expiryBytes)) {
+                                    bitExpiries.put(bitPosition, Bytes.toLong(expiryBytes));
+                                }
+                            });
+                }));
+        return existingExpiries;
     }
 
     @Override

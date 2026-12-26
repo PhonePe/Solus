@@ -22,6 +22,8 @@ import com.phonepe.solus.exception.ErrorCode;
 import com.phonepe.solus.exception.SolusException;
 import com.phonepe.solus.hbase.HBaseTableConnection;
 import com.phonepe.solus.store.context.impl.HBaseStorageContext;
+import com.phonepe.solus.filter.impl.EntityWithBitPositions;
+import com.phonepe.solus.store.hbase.HBaseDeDuperDataStore;
 import io.dropwizard.validation.BaseValidator;
 import org.junit.After;
 import org.junit.Assert;
@@ -179,6 +181,58 @@ public class HBaseDeDuperTest {
         } catch (SolusException e) {
             Assert.assertEquals(ErrorCode.DEDUPER_NOT_FOUND, e.getErrorCode());
         }
+    }
+
+
+    @Test
+    public void testBatchAddTwiceWithShortLifeExpires() throws Exception {
+        Set<String> entities = new HashSet<>(Arrays.asList("SHORT_EXP_1", "SHORT_EXP_2"));
+        solusEngine.add(DE_DUPER_NAME, entities, 1000L);
+        solusEngine.add(DE_DUPER_NAME, entities, 1000L);
+
+        Map<String, Boolean> beforeExpiry = solusEngine.checkAbsence(DE_DUPER_NAME, entities);
+        Assert.assertFalse(beforeExpiry.get("SHORT_EXP_1"));
+        Assert.assertFalse(beforeExpiry.get("SHORT_EXP_2"));
+
+        Thread.sleep(1500L);
+
+        Map<String, Boolean> afterExpiry = solusEngine.checkAbsence(DE_DUPER_NAME, entities);
+        Assert.assertTrue(afterExpiry.get("SHORT_EXP_1"));
+        Assert.assertTrue(afterExpiry.get("SHORT_EXP_2"));
+    }
+
+    @Test
+    public void testShortExpiryDoesNotOverwriteLongerExpiryOnSharedShard() throws Exception {
+        MockHBaseConnection connection = new MockHBaseConnection();
+        HBaseTableConnection tableConnection = new HBaseTableConnection(false, connection);
+        HBaseDeDuperDataStore<String> dataStore = new HBaseDeDuperDataStore<>(
+                CLIENT_ID, tableConnection, "coupons_bloom_filter", "NB6");
+        DeDuper deDuper = solusEngine.getDeDuper(DE_DUPER_NAME);
+
+        EntityWithBitPositions<String> longLived = EntityWithBitPositions.<String>builder()
+                .entity("LONG_LIVED")
+                .bitPositions(Arrays.asList(1, 2, 3))
+                .build();
+        EntityWithBitPositions<String> shortLivedSharingBit = EntityWithBitPositions.<String>builder()
+                .entity("SHORT_LIVED")
+                .bitPositions(Arrays.asList(1, 4, 5))
+                .build();
+
+        // Single update path: 1-hour life followed by 1 ms life sharing shard and bit 1
+        dataStore.update(DE_DUPER_NAME, 100L, DeDuperLevel.XDC, longLived, 3_600_000L, 86400);
+        dataStore.update(DE_DUPER_NAME, 100L, DeDuperLevel.XDC, shortLivedSharingBit, 1L, 86400);
+        Thread.sleep(20L);
+        Assert.assertEquals(3, dataStore.getSetBitsCount(deDuper, 100L, longLived));
+
+        // Batch update path: 1-hour life followed by 1 ms life sharing shard and bit 1
+        dataStore.batchUpdate(DE_DUPER_NAME, DeDuperLevel.XDC,
+                Collections.singletonMap(200L, Collections.singletonList(longLived)), 3_600_000L, 86400);
+        dataStore.batchUpdate(DE_DUPER_NAME, DeDuperLevel.XDC,
+                Collections.singletonMap(200L, Collections.singletonList(shortLivedSharingBit)), 1L, 86400);
+        Thread.sleep(20L);
+        Map<String, Boolean> absence = dataStore.batchGetEntitiesSetBitsCounts(
+                deDuper, Collections.singletonMap(200L, Collections.singletonList(longLived)));
+        Assert.assertFalse(absence.get("LONG_LIVED"));
     }
 
     @After

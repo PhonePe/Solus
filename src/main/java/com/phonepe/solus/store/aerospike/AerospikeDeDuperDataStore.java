@@ -16,16 +16,17 @@
 
 package com.phonepe.solus.store.aerospike;
 
-import com.aerospike.client.Bin;
 import com.aerospike.client.IAerospikeClient;
 import com.aerospike.client.Key;
-import com.aerospike.client.Value;
 import com.aerospike.client.Record;
 import com.aerospike.client.BatchRecord;
 import com.aerospike.client.BatchRead;
 import com.aerospike.client.BatchWrite;
 import com.aerospike.client.ResultCode;
 import com.aerospike.client.Operation;
+import com.aerospike.client.exp.Exp;
+import com.aerospike.client.exp.ExpOperation;
+import com.aerospike.client.exp.ExpWriteFlags;
 import com.aerospike.client.policy.BatchWritePolicy;
 import com.aerospike.client.policy.RecordExistsAction;
 import com.aerospike.client.policy.WritePolicy;
@@ -42,6 +43,7 @@ import lombok.AllArgsConstructor;
 import org.apache.commons.lang3.tuple.Pair;
 
 import java.util.Date;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -91,14 +93,13 @@ public class AerospikeDeDuperDataStore<T> implements IDeDuperDataStore<T> {
             writePolicy.expiration = deduperExpiry;
             writePolicy.sendKey = true;
             // alter operations for all bits with new ttl
-            final Long expiryTime = new Date().getTime() + ttl;
+            final long expiryTime = new Date().getTime() + ttl;
+            final Set<String> ttlBins = fetchTTLBinsV2(Collections.singleton(farm), entityWithBitPositions.getBitPositions());
             AerospikeUtils.retryer.call(() -> {
-                aerospikeClient.put(
+                aerospikeClient.operate(
                         writePolicy,
                         new Key(namespace, getSetName(level), buildDeDuperKey(deDuperName, shardId)),
-                        fetchTTLBinsV2(Collections.singleton(farm), entityWithBitPositions.getBitPositions()).stream()
-                                .map(binName -> new Bin(binName, Value.get(expiryTime)))
-                                .toArray(Bin[]::new)
+                        keepLatestExpiry(ttlBins, expiryTime)
                 );
                 return null;
             });
@@ -117,10 +118,11 @@ public class AerospikeDeDuperDataStore<T> implements IDeDuperDataStore<T> {
                             final int deduperExpiry) {
         try {
             // alter operations for all bits with new ttl
-            final Long expiryTime = new Date().getTime() + ttl;
+            final long expiryTime = new Date().getTime() + ttl;
             final List<BatchRecord> batchWrites = buildBatchWrites(deDuperName, level, shardGroupedEntities, expiryTime, deduperExpiry);
             AerospikeUtils.retryer.call(() ->
                     aerospikeClient.operate(aerospikeClient.getBatchPolicyDefault(), batchWrites));
+            checkIfBatchOpIsSuccessful(batchWrites);
         } catch (ExecutionException e) {
             throw SolusException.propagate(ErrorMessages.UPDATE_BIN_ERROR, e, ErrorCode.AEROSPIKE_ERROR);
         } catch (RetryException e) {
@@ -271,9 +273,7 @@ public class AerospikeDeDuperDataStore<T> implements IDeDuperDataStore<T> {
                                     ).stream()
                             )
                             .collect(Collectors.toSet());
-                    final Operation[] operations = allBins.stream()
-                            .map(binName -> Operation.add(new Bin(binName, Value.get(expiryTime))))
-                            .toArray(Operation[]::new);
+                    final Operation[] operations = keepLatestExpiry(allBins, expiryTime);
                     return Pair.of(
                             new Key(namespace, getSetName(level), buildDeDuperKey(deDuperName, shardEntitiesEntry.getKey())),
                             operations
@@ -281,6 +281,19 @@ public class AerospikeDeDuperDataStore<T> implements IDeDuperDataStore<T> {
                 })
                 .map(keyBinsPair -> (BatchRecord) new BatchWrite(batchWritePolicy, keyBinsPair.getKey(), keyBinsPair.getValue()))
                 .toList();
+    }
+
+
+    private static Operation[] keepLatestExpiry(final Collection<String> binNames, final long expiryTime) {
+        return binNames.stream()
+                .map(binName -> ExpOperation.write(
+                        binName,
+                        Exp.build(Exp.cond(
+                                Exp.binExists(binName),
+                                Exp.max(Exp.intBin(binName), Exp.val(expiryTime)),
+                                Exp.val(expiryTime))),
+                        ExpWriteFlags.DEFAULT))
+                .toArray(Operation[]::new);
     }
 
     private Set<String> fetchTTLBins(final Set<String> allFarms, final List<Integer> bitPositions) {
